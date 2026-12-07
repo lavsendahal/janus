@@ -12,8 +12,10 @@ Reads directly from ablation_summary_merlin/duke.csv produced by
 collect_ablation_results.py.
 
 Usage:
-    python janus/ablation/plot_perturbation_robustness.py
+    python ablation/plot_perturbation_robustness.py --help
 """
+
+import argparse
 
 import numpy as np
 import pandas as pd
@@ -42,21 +44,9 @@ COLOR_GATED  = '#1976D2'   # blue  — GatedFusion (JANUS)
 COLOR_SCALAR = '#D32F2F'   # red   — ScalarFusion
 COLOR_VIT    = '#F57C00'   # amber — ViT-Baseline (no scalars)
 
-# ── Paths ─────────────────────────────────────────────────────────────────────
-ABLATION_ROOT = Path("/scratch/railabs/ld258/output/ct_triage/janus/ablation")
-OUTPUT_DIR    = Path("/scratch/railabs/ld258/output/ct_triage/janus/miccai2026/figures")
-
-GAP_PREDICTIONS = {
-    "merlin": "/scratch/railabs/ld258/output/ct_triage/janus/runs/JanusGAP/2026-02-10_16-42-53_seed25/merlin/test_predictions.csv",
-    "duke"  : "/scratch/railabs/ld258/output/ct_triage/janus/runs/JanusGAP/2026-02-10_16-42-53_seed25/duke/test_predictions.csv",
-}
-LABELS = {
-    "merlin": "/scratch/railabs/ld258/dataset/merlin/merlinabdominalctdataset/zero_shot_findings_disease_cls.csv",
-    "duke"  : "/scratch/railabs/ld258/output/ct_triage/macroradiomics/duke/duke_disease_labels_consensus.csv",
-}
 PANEL_TITLES = {
-    "merlin": "Internal Cohort (MERLIN)",
-    "duke"  : "External Dataset (Private)",
+    "merlin": "Internal Dataset (MERLIN)",
+    "duke"  : "External Dataset (Duke-Abdomen)",
 }
 
 
@@ -84,7 +74,7 @@ def compute_macro_auroc(preds_csv: str, labels_csv: str) -> float:
     return float(np.mean(aurocs)) if aurocs else np.nan
 
 
-def plot_panel(ax, df: pd.DataFrame, vit_auroc: float, title: str):
+def plot_panel(ax, df: pd.DataFrame, vit_auroc: float, title: str, ylim: tuple = None):
     pcts = sorted(df["pct"].unique())
 
     for model, color, label, ls, marker in [
@@ -122,10 +112,11 @@ def plot_panel(ax, df: pd.DataFrame, vit_auroc: float, title: str):
     ax.set_xticks(pcts)
     ax.set_xlim(-3, 55)
 
-    all_vals = df["macro_auroc_mean"].values
-    ymin = min(all_vals.min(), vit_auroc) - 0.015
-    ymax = max(all_vals.max(), vit_auroc) + 0.015
-    ax.set_ylim(ymin, ymax)
+    if ylim is None:
+        all_vals = df["macro_auroc_mean"].values
+        ylim = (min(all_vals.min(), vit_auroc) - 0.015,
+                max(all_vals.max(), vit_auroc) + 0.015)
+    ax.set_ylim(*ylim)
 
     ax.legend(loc="lower left", framealpha=0.95,
               edgecolor="#CCCCCC", fancybox=True)
@@ -133,28 +124,49 @@ def plot_panel(ax, df: pd.DataFrame, vit_auroc: float, title: str):
 
 
 def main():
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--ablation-root", type=Path, required=True)
+    parser.add_argument("--output-dir", type=Path, required=True)
+    for dataset in ("merlin", "duke"):
+        parser.add_argument(f"--{dataset}-predictions", type=Path, required=True)
+        parser.add_argument(f"--{dataset}-labels", type=Path, required=True)
+    args = parser.parse_args()
+    args.output_dir.mkdir(parents=True, exist_ok=True)
 
     fig, axes = plt.subplots(1, 2, figsize=(13, 5.5), facecolor="white")
 
-    for ax, dataset in zip(axes, ["merlin", "duke"]):
-        csv_path = ABLATION_ROOT / f"ablation_summary_{dataset}.csv"
+    # Collect data for both datasets first to compute a shared y-axis range
+    dataset_data = {}
+    for dataset in ["merlin", "duke"]:
+        csv_path = args.ablation_root / f"ablation_summary_{dataset}.csv"
         if not csv_path.exists():
             print(f"WARNING: {csv_path} not found — skipping {dataset}")
             continue
-
         df = pd.read_csv(csv_path)
-
-        # Compute ViT-Baseline AUROC from GAP predictions
-        vit_auroc = compute_macro_auroc(GAP_PREDICTIONS[dataset], LABELS[dataset])
+        vit_auroc = compute_macro_auroc(getattr(args, f"{dataset}_predictions"), getattr(args, f"{dataset}_labels"))
         print(f"{dataset} ViT-Baseline AUROC: {vit_auroc:.2f}")
+        dataset_data[dataset] = (df, vit_auroc)
 
-        plot_panel(ax, df, vit_auroc, PANEL_TITLES[dataset])
+    if not dataset_data:
+        parser.error("No ablation summary files were found.")
+
+    # Global y-axis limits across both panels
+    all_means = np.concatenate([df["macro_auroc_mean"].values for df, _ in dataset_data.values()])
+    all_vits  = [vit for _, vit in dataset_data.values()]
+    global_ymin = min(all_means.min(), min(all_vits)) - 0.015
+    global_ymax = max(all_means.max(), max(all_vits)) + 0.015
+    shared_ylim = (global_ymin, global_ymax)
+
+    for ax, dataset in zip(axes, ["merlin", "duke"]):
+        if dataset not in dataset_data:
+            continue
+        df, vit_auroc = dataset_data[dataset]
+        plot_panel(ax, df, vit_auroc, PANEL_TITLES[dataset], ylim=shared_ylim)
 
     plt.tight_layout(pad=2.5)
 
     for fmt in ["pdf", "png", "svg"]:
-        p = OUTPUT_DIR / f"perturbation_robustness.{fmt}"
+        p = args.output_dir / f"perturbation_robustness.{fmt}"
         fig.savefig(p, format=fmt, bbox_inches="tight", facecolor="white",
                     **({"dpi": 300} if fmt == "png" else {}))
         print(f"Saved: {p}")
